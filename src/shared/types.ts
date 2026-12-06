@@ -316,7 +316,6 @@ export interface ApiContracts {
   readonly submitRunRequest: SubmitRunRequest;
   readonly submitRunResponse: SubmitRunResponse;
   readonly leaderboard: LeaderboardResponse;
-  readonly monthlyLeaderboard: MonthlyLeaderboardResponse;
   readonly heatmap: HeatmapResponse;
   readonly shareCommentRequest: ShareCommentRequest;
   readonly shareCommentResponse: ShareCommentResponse;

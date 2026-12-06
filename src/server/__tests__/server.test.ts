@@ -14,7 +14,6 @@ import {
   type HeatmapResponse,
   type LeaderboardResponse,
   type LevelDefinition,
-  type MonthlyLeaderboardResponse,
   type ShareCommentResponse,
   type SubmitRunResponse,
 } from '../../shared/types';
@@ -30,13 +29,14 @@ import {
   getArchiveParks,
   selectDailyLevel,
 } from '../levels';
-import type {
-  RedditLike,
-  RedisLike,
-  RedisTxLike,
-  ServerContextLike,
-  ZMemberEntry,
-  ZRangeByOptions,
+import {
+  readMonthlyLeaderboard,
+  type RedditLike,
+  type RedisLike,
+  type RedisTxLike,
+  type ServerContextLike,
+  type ZMemberEntry,
+  type ZRangeByOptions,
 } from '../storage';
 
 // ---------------------------------------------------------------------------
@@ -1360,14 +1360,13 @@ describe('Checkpoint (item 19): "safe so far" runs', () => {
 });
 
 describe('Monthly Ranger Points leaderboard & automated end-of-month standings post', () => {
-  it('ranks monthly points descending with competition ties, pins outside-top-10 userEntry, and skips replay farming', async () => {
+  it('tracks monthly points secretly (404 on public API), ranks ties descending, and skips replay farming', async () => {
     const harness = createHarness('2026-12-01T10:00:00.000Z');
     const { app, reddit, redis } = harness;
 
     // 10 rangers escape cleanly on Day 1 (Park #2, Par 10 -> (100+40+50+25)=215 pts)
     for (let i = 1; i <= 10; i += 1) {
       reddit.currentUsername = `u_top_${i}`;
-      reddit.snoovatars.set(`u_top_${i}`, `https://i.redd.it/snoovatar/top_${i}.png`);
       const res = await postJson(app, '/api/run', { moves: PARK_2_PAR_MOVES });
       expect(res.status).toBe(200);
     }
@@ -1381,17 +1380,20 @@ describe('Monthly Ranger Points leaderboard & automated end-of-month standings p
     await postJson(app, '/api/run', { moves: PARK_4_PAR_MOVES });
     expect(await redis.zScore(monthlyLbKey('2026-12'), 'u_top_1')).toBe(420);
 
-    // u_late escapes Park #4 cleanly (Par 11 -> (100+30+50+25)=205 pts < 215 -> rank 11)
+    // u_late escapes Park #4 cleanly (Par 11 -> 205 pts < 215 -> rank 11)
     reddit.currentUsername = 'u_late';
-    reddit.snoovatars.set('u_late', 'https://i.redd.it/snoovatar/late.png');
     await postJson(app, '/api/run', { moves: PARK_4_PAR_MOVES });
 
-    // Verify monthly leaderboard returns top 10 + pinned u_late at rank 11 with cached Snoovatars
-    const avatarSpy = vi.spyOn(reddit, 'getSnoovatarUrl');
-    const res = await app.request('/api/leaderboard/monthly');
-    expect(res.status).toBe(200);
-    const lb = (await res.json()) as MonthlyLeaderboardResponse;
-    expect(avatarSpy).not.toHaveBeenCalled();
+    // Public API must stay 404 so monthly standings remain a secret until the end-of-month reveal post
+    expect((await app.request('/api/leaderboard/monthly')).status).toBe(404);
+
+    // Internal monthly reader computes exact Top 10 + competition ties + rank 11 userEntry
+    const lb = await readMonthlyLeaderboard({
+      redis,
+      reddit,
+      monthKey: '2026-12',
+      currentUsername: 'u_late',
+    });
     expect(lb.monthKey).toBe('2026-12');
     expect(lb.monthLabel).toBe('December 2026');
     expect(lb.totalRangers).toBe(11);
@@ -1403,7 +1405,6 @@ describe('Monthly Ranger Points leaderboard & automated end-of-month standings p
       rank: 11,
       username: 'u_late',
       points: 205,
-      snoovatarUrl: 'https://i.redd.it/snoovatar/late.png',
       isCurrentUser: true,
     });
   });

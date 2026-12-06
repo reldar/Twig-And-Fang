@@ -83,11 +83,6 @@ export function avatarsKey(dayKey: string): string {
   return `avatars:${dayKey}`;
 }
 
-/** `mavatars:{YYYY-MM}` hash of username → snoovatar URL for monthly standings. */
-export function monthlyAvatarsKey(monthKey: string): string {
-  return `mavatars:${monthKey}`;
-}
-
 /** `monthly_posted:{YYYY-MM}` idempotency marker so the 1st-of-month recap posts at most once. */
 export function monthlyPostedKey(monthKey: string): string {
   return `monthly_posted:${monthKey}`;
@@ -324,23 +319,16 @@ export async function readMonthlyLeaderboard(params: {
   readonly currentUsername: string | null;
   readonly includeAvatars?: boolean;
 }): Promise<MonthlyLeaderboardResponse> {
-  const { redis, reddit, monthKey, currentUsername, includeAvatars = true } = params;
+  const { redis, reddit, monthKey, currentUsername, includeAvatars = false } = params;
   const key = monthlyLbKey(monthKey);
 
-  const [rawTop, totalRangers, storedAvatars] = await Promise.all([
+  const [rawTop, totalRangers] = await Promise.all([
     redis.zRange(key, 0, 9, { by: 'rank', reverse: true }),
     redis.zCard(key),
-    includeAvatars
-      ? redis.hGetAll(monthlyAvatarsKey(monthKey)).catch((): Record<string, string> => ({}))
-      : Promise.resolve({} as Record<string, string>),
   ]);
 
-  const avatarFor = async (member: string): Promise<string | undefined> => {
-    if (!includeAvatars) return undefined;
-    return member in storedAvatars
-      ? storedAvatars[member] || undefined
-      : safeGetSnoovatar(reddit, member);
-  };
+  const avatarFor = async (member: string): Promise<string | undefined> =>
+    includeAvatars ? safeGetSnoovatar(reddit, member) : undefined;
 
   const rankedTop = assignMonthlyCompetitionRanks(rawTop);
 
@@ -901,18 +889,12 @@ export async function recordDailyRunInRedis(
         rank = await computeCompetitionRank(redis, dayKey, bestSteps, zRank);
       }
 
-      if (newLeaderboardScore !== null || pointsDelta > 0) {
-        // One Reddit call per leaderboard entry/improvement, so opening daily or monthly standings needs none.
+      if (newLeaderboardScore !== null) {
+        // One Reddit call per leaderboard entry/improvement, so opening the leaderboard needs none.
         try {
           const url = (await reddit.getSnoovatarUrl(username)) ?? '';
-          if (newLeaderboardScore !== null) {
-            await redis.hSet(avatarsKey(dayKey), { [username]: url });
-            await redis.expire(avatarsKey(dayKey), DAILY_KEY_TTL_SECONDS);
-          }
-          if (pointsDelta > 0) {
-            await redis.hSet(monthlyAvatarsKey(monthKey), { [username]: url });
-            await redis.expire(monthlyAvatarsKey(monthKey), MONTHLY_KEY_TTL_SECONDS);
-          }
+          await redis.hSet(avatarsKey(dayKey), { [username]: url });
+          await redis.expire(avatarsKey(dayKey), DAILY_KEY_TTL_SECONDS);
         } catch {
           // Leaderboard falls back to a live lookup for players missing from the hash.
         }

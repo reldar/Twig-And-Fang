@@ -12,7 +12,6 @@ import {
   pointsKey,
   type ArchiveParkSummary,
   type DailyStateResponse,
-  type MonthlyLeaderboardResponse,
   type SubmitRunResponse,
 } from '../../shared/types';
 import { createApp } from '../app';
@@ -210,11 +209,8 @@ describe('server daily bank, anti-spoiler guards & Sunday Safari 2x points', () 
     expect(replay.userProgress.pointsEarned).toBe(expectedPoints);
     expect(replay.userProgress.totalPoints).toBe(expectedPoints);
     expect(await redis.zScore(monthlyLbKey('2026-12'), 'ranger_sam')).toBe(expectedPoints);
-
-    const monthlyRes = await app.request('/api/leaderboard/monthly');
-    expect(monthlyRes.status).toBe(200);
-    const monthly = (await monthlyRes.json()) as MonthlyLeaderboardResponse;
-    expect(monthly.entries[0]).toMatchObject({ rank: 1, username: 'ranger_sam', points: expectedPoints });
+    // Monthly standings stay secret until the end-of-month community reveal post
+    expect((await app.request('/api/leaderboard/monthly')).status).toBe(404);
   });
 
   it('never imports server daily bank or generator modules from src/client', () => {

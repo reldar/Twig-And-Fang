@@ -28,7 +28,6 @@ import {
   type LeaderboardEntry,
   type LeaderboardResponse,
   type LevelDefinition,
-  type MonthlyLeaderboardResponse,
   type ShareCommentRequest,
   type ShareCommentResponse,
   type SubmitRunResponse,
@@ -663,34 +662,6 @@ export function createApp(deps: AppDependencies): Hono {
         },
         200,
       );
-    } catch {
-      return c.json<ApiErrorResponse>(
-        {
-          status: 'error',
-          code: 'LEADERBOARD_UNAVAILABLE',
-          message: 'The leaderboard is napping. Your run still counts.',
-        },
-        503,
-      );
-    }
-  });
-
-  // -------------------------------------------------------------------------
-  // GET /api/leaderboard/monthly — Top 10 Monthly Ranger Points + Pinned User
-  // -------------------------------------------------------------------------
-  api.get('/leaderboard/monthly', async (c) => {
-    const currentDate = getNow();
-    const monthKey = monthKeyFromDate(currentDate);
-    const currentUsername = await safeGetUsername(deps.reddit);
-
-    try {
-      const board = await readMonthlyLeaderboard({
-        redis: deps.redis,
-        reddit: deps.reddit,
-        monthKey,
-        currentUsername,
-      });
-      return c.json<MonthlyLeaderboardResponse>(board, 200);
     } catch {
       return c.json<ApiErrorResponse>(
         {
