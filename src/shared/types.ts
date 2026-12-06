@@ -265,6 +265,22 @@ export interface LeaderboardResponse {
   readonly totalEscapes: number;
 }
 
+export interface MonthlyLeaderboardEntry {
+  readonly rank: number;
+  readonly username: string;
+  readonly points: number;
+  readonly snoovatarUrl?: string;
+  readonly isCurrentUser?: boolean;
+}
+
+export interface MonthlyLeaderboardResponse {
+  readonly monthKey: string;
+  readonly monthLabel: string;
+  readonly entries: readonly MonthlyLeaderboardEntry[];
+  readonly userEntry: MonthlyLeaderboardEntry | null;
+  readonly totalRangers: number;
+}
+
 export interface HeatmapResponse {
   readonly dayKey: string;
   readonly parkNumber: number;
@@ -300,6 +316,7 @@ export interface ApiContracts {
   readonly submitRunRequest: SubmitRunRequest;
   readonly submitRunResponse: SubmitRunResponse;
   readonly leaderboard: LeaderboardResponse;
+  readonly monthlyLeaderboard: MonthlyLeaderboardResponse;
   readonly heatmap: HeatmapResponse;
   readonly shareCommentRequest: ShareCommentRequest;
   readonly shareCommentResponse: ShareCommentResponse;
@@ -307,16 +324,19 @@ export interface ApiContracts {
 }
 
 // ---------------------------------------------------------------------------
-// Redis Key Builders (`lb:{day}`, `heat:{day}`, `best:{day}:{user}`, `streak:{user}`)
+// Redis Key Builders (`lb:{day}`, `mlb:{month}`, `heat:{day}`, `best:{day}:{user}`, `streak:{user}`, `pts:{user}`)
 // ---------------------------------------------------------------------------
 
 export type LeaderboardRedisKey = `lb:${string}`;
+export type MonthlyLeaderboardRedisKey = `mlb:${string}`;
 export type HeatmapRedisKey = `heat:${string}`;
 export type UserBestRedisKey = `best:${string}:${string}`;
 export type UserStreakRedisKey = `streak:${string}`;
 export type UserPointsRedisKey = `pts:${string}`;
 
 export const lbKey = (day: string): LeaderboardRedisKey => `lb:${day}`;
+export const monthlyLbKey = (month: string): MonthlyLeaderboardRedisKey =>
+  `mlb:${month}`;
 export const heatKey = (day: string): HeatmapRedisKey => `heat:${day}`;
 export const bestKey = (day: string, user: string): UserBestRedisKey =>
   `best:${day}:${user}`;
@@ -327,6 +347,7 @@ export const pointsKey = (user: string): UserPointsRedisKey =>
 
 export const redisKeys = {
   lb: lbKey,
+  monthlyLb: monthlyLbKey,
   heat: heatKey,
   best: bestKey,
   streak: streakKey,

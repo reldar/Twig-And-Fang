@@ -6,6 +6,7 @@ import {
   bestKey,
   heatKey,
   lbKey,
+  monthlyLbKey,
   streakKey,
   type Action,
   type ApiErrorResponse,
@@ -13,6 +14,7 @@ import {
   type HeatmapResponse,
   type LeaderboardResponse,
   type LevelDefinition,
+  type MonthlyLeaderboardResponse,
   type ShareCommentResponse,
   type SubmitRunResponse,
 } from '../../shared/types';
@@ -20,8 +22,8 @@ import {
   API_BODY_LIMIT_BYTES,
   FORBIDDEN_RUN_KEYS,
   MAX_ATTEMPT_HISTORY,
-  POST_TITLE,
   RUN_RATE_LIMIT_MAX_PER_MINUTE,
+  buildDailyPostTitle,
   createApp,
 } from '../app';
 import {
@@ -175,6 +177,20 @@ class InMemoryRedis implements RedisLike {
     return sliced;
   }
 
+  async zIncrBy(key: string, member: string, value: number): Promise<number> {
+    this.guard();
+    this.writeOpsCount += 1;
+    this.bump(key);
+    let zset = this.zsets.get(key);
+    if (!zset) {
+      zset = new Map<string, number>();
+      this.zsets.set(key, zset);
+    }
+    const next = (zset.get(member) ?? 0) + value;
+    zset.set(member, next);
+    return next;
+  }
+
   async zScore(key: string, member: string): Promise<number | undefined> {
     this.guard();
     return this.zsets.get(key)?.get(member);
@@ -238,6 +254,7 @@ class InMemoryRedis implements RedisLike {
       multi: async () => {},
       set: async (k, v) => { queue.push(() => this.set(k, v)); },
       zAdd: async (k, ...m) => { queue.push(() => this.zAdd(k, ...m)); },
+      zIncrBy: async (k, m, v) => { queue.push(() => this.zIncrBy(k, m, v)); },
       hIncrBy: async (k, f, v) => { queue.push(() => this.hIncrBy(k, f, v)); },
       expire: async (k, sec) => { queue.push(() => this.expire(k, sec)); },
       unwatch: async () => { this.unwatchCount += 1; },
@@ -272,6 +289,12 @@ class MockReddit implements RedditLike {
     id: string;
     subredditName?: string;
     title: string;
+  }> = [];
+  public readonly textPosts: Array<{
+    id: string;
+    subredditName: string;
+    title: string;
+    text: string;
   }> = [];
 
   public failSnoovatarUsers = new Set<string>();
@@ -328,6 +351,19 @@ class MockReddit implements RedditLike {
     }
     const id = `t3_post_${this.customPosts.length + 1}`;
     this.customPosts.push({ id, ...options });
+    return { id };
+  }
+
+  async submitPost(options: {
+    subredditName: string;
+    title: string;
+    text: string;
+  }): Promise<{ readonly id: string }> {
+    if (this.failSubmitPost) {
+      throw new Error('Failed to create text post');
+    }
+    const id = `t3_text_${this.textPosts.length + 1}`;
+    this.textPosts.push({ id, ...options });
     return { id };
   }
 }
@@ -958,7 +994,7 @@ describe('Graceful Redis & Reddit error handling + internal Devvit endpoints (N6
     expect(await menuRes.json()).toEqual({
       navigateTo: 'https://reddit.com/r/dinodashtest/comments/t3_post_1',
     });
-    expect(reddit.customPosts[0]?.title).toBe(POST_TITLE);
+    expect(reddit.customPosts[0]?.title).toBe(buildDailyPostTitle(PARK_1));
 
     const installRes = await postJson(app, '/internal/triggers/on-app-install', {
       type: 'OnAppInstall',
@@ -1251,13 +1287,20 @@ describe('Step 4 scale & reliability', () => {
     expect(redis.expirations.has(streakKey('ranger_alice'))).toBe(false);
   });
 
-  it('(10) the daily scheduler task creates a post whose title stays true on later days', async () => {
-    const { app, reddit } = createHarness('2026-11-30T00:00:05.000Z');
+  it('(10) the daily scheduler task creates a unique title for each UTC day', async () => {
+    const harness = createHarness('2026-11-30T00:00:05.000Z');
+    const { app, reddit } = harness;
     const res = await postJson(app, '/internal/scheduler/daily-post', {});
     expect(res.status).toBe(200);
     expect(reddit.customPosts).toHaveLength(1);
-    expect(reddit.customPosts[0]?.title).toBe(POST_TITLE);
-    expect(POST_TITLE).not.toMatch(/#\d|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|\b\d+\b/);
+    expect(reddit.customPosts[0]?.title).toBe(buildDailyPostTitle(PARK_1));
+
+    // Next UTC day gets a distinct park title
+    harness.setNow(new Date('2026-12-01T00:00:05.000Z'));
+    const res2 = await postJson(app, '/internal/scheduler/daily-post', {});
+    expect(res2.status).toBe(200);
+    expect(reddit.customPosts[1]?.title).toBe(buildDailyPostTitle(PARK_2));
+    expect(reddit.customPosts[1]?.title).not.toBe(reddit.customPosts[0]?.title);
 
     reddit.failSubmitPost = true;
     expect((await postJson(app, '/internal/scheduler/daily-post', {})).status).toBe(500);
@@ -1313,5 +1356,142 @@ describe('Checkpoint (item 19): "safe so far" runs', () => {
     await postJson(app, '/api/run', { moves: PARK_1_CAUGHT_MOVES });
     const stored = JSON.parse(redis.strings.get(bestKey('2026-11-30', 'ranger_alice'))!) as SubmitRunResponse['userProgress'];
     expect(stored).toMatchObject({ attemptsCount: 2, catchesCount: 1, attemptHistory: ['caught'] });
+  });
+});
+
+describe('Monthly Ranger Points leaderboard & automated end-of-month standings post', () => {
+  it('ranks monthly points descending with competition ties, pins outside-top-10 userEntry, and skips replay farming', async () => {
+    const harness = createHarness('2026-12-01T10:00:00.000Z');
+    const { app, reddit, redis } = harness;
+
+    // 10 rangers escape cleanly on Day 1 (Park #2, Par 10 -> (100+40+50+25)=215 pts)
+    for (let i = 1; i <= 10; i += 1) {
+      reddit.currentUsername = `u_top_${i}`;
+      reddit.snoovatars.set(`u_top_${i}`, `https://i.redd.it/snoovatar/top_${i}.png`);
+      const res = await postJson(app, '/api/run', { moves: PARK_2_PAR_MOVES });
+      expect(res.status).toBe(200);
+    }
+
+    // u_top_1 also escapes on Day 4 (Park #4, Par 11 -> +205 pts = 420 pts total) -> solo #1
+    harness.setNow(new Date('2026-12-03T12:00:00.000Z'));
+    reddit.currentUsername = 'u_top_1';
+    await postJson(app, '/api/run', { moves: PARK_4_PAR_MOVES });
+
+    // Replaying Day 4 must not farm extra monthly points
+    await postJson(app, '/api/run', { moves: PARK_4_PAR_MOVES });
+    expect(await redis.zScore(monthlyLbKey('2026-12'), 'u_top_1')).toBe(420);
+
+    // u_late escapes Park #4 cleanly (Par 11 -> (100+30+50+25)=205 pts < 215 -> rank 11)
+    reddit.currentUsername = 'u_late';
+    reddit.snoovatars.set('u_late', 'https://i.redd.it/snoovatar/late.png');
+    await postJson(app, '/api/run', { moves: PARK_4_PAR_MOVES });
+
+    // Verify monthly leaderboard returns top 10 + pinned u_late at rank 11 with cached Snoovatars
+    const avatarSpy = vi.spyOn(reddit, 'getSnoovatarUrl');
+    const res = await app.request('/api/leaderboard/monthly');
+    expect(res.status).toBe(200);
+    const lb = (await res.json()) as MonthlyLeaderboardResponse;
+    expect(avatarSpy).not.toHaveBeenCalled();
+    expect(lb.monthKey).toBe('2026-12');
+    expect(lb.monthLabel).toBe('December 2026');
+    expect(lb.totalRangers).toBe(11);
+    expect(lb.entries).toHaveLength(10);
+    expect(lb.entries[0]).toMatchObject({ rank: 1, username: 'u_top_1', points: 420 });
+    expect(lb.entries[1]?.rank).toBe(2);
+    expect(lb.entries[2]?.rank).toBe(2); // 9-way tie for #2 at 215 pts
+    expect(lb.userEntry).toMatchObject({
+      rank: 11,
+      username: 'u_late',
+      points: 205,
+      snoovatarUrl: 'https://i.redd.it/snoovatar/late.png',
+      isCurrentUser: true,
+    });
+  });
+
+  it('posts previous month standings on the 1st UTC, awards champion flair, prevents duplicate runs, and skips empty months', async () => {
+    const harness = createHarness('2026-12-01T10:00:00.000Z');
+    const { app, reddit } = harness;
+
+    // Two players escape in December 2026
+    reddit.currentUsername = 'ranger_champ';
+    await postJson(app, '/api/run', { moves: PARK_2_PAR_MOVES }); // 215 pts
+    harness.setNow(new Date('2026-12-03T10:00:00.000Z'));
+    await postJson(app, '/api/run', { moves: PARK_4_PAR_MOVES }); // +205 -> 420 pts
+
+    reddit.currentUsername = 'ranger_second';
+    await postJson(app, '/api/run', { moves: PARK_4_PAR_MOVES }); // 205 pts
+
+    // 1st of January 2027 at 00:05 UTC -> posts December 2026 standings!
+    harness.setNow(new Date('2027-01-01T00:05:00.000Z'));
+
+    // First simulate a transient Reddit failure -> lock must release so retry succeeds
+    reddit.failSubmitPost = true;
+    expect((await postJson(app, '/internal/scheduler/monthly-leaderboard', {})).status).toBe(500);
+    expect(reddit.textPosts).toHaveLength(0);
+
+    // Retry succeeds
+    reddit.failSubmitPost = false;
+    const okRes = await postJson(app, '/internal/scheduler/monthly-leaderboard', {});
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toMatchObject({
+      status: 'success',
+      monthKey: '2026-12',
+      title: 'Twig & Fang · December 2026 standings: top rangers of the month',
+    });
+    expect(reddit.textPosts).toHaveLength(1);
+    const post = reddit.textPosts[0]!;
+    expect(post.text).toContain('| #1 | u/ranger_champ | 420 pts |');
+    expect(post.text).toContain('| #2 | u/ranger_second | 205 pts |');
+    expect(post.text).toContain('January 2027 starts fresh at 0 points.');
+    expect(post.text).not.toMatch(/\p{Extended_Pictographic}|\u2014/u);
+    expect(reddit.flairs.some((f) => f.username === 'ranger_champ' && f.text === 'December Top Ranger')).toBe(true);
+
+    // Duplicate scheduler trigger on the same month is skipped cleanly
+    const dupRes = await postJson(app, '/internal/scheduler/monthly-leaderboard', {});
+    expect(dupRes.status).toBe(200);
+    expect(await dupRes.json()).toEqual({
+      status: 'skipped',
+      reason: 'already_posted',
+      monthKey: '2026-12',
+    });
+    expect(reddit.textPosts).toHaveLength(1);
+
+    // February 1st with zero January escapes skips posting cleanly
+    harness.setNow(new Date('2027-02-01T00:05:00.000Z'));
+    const emptyRes = await postJson(app, '/internal/scheduler/monthly-leaderboard', {});
+    expect(emptyRes.status).toBe(200);
+    expect(await emptyRes.json()).toEqual({
+      status: 'skipped',
+      reason: 'no_entries',
+      monthKey: '2027-01',
+    });
+    expect(reddit.textPosts).toHaveLength(1);
+  });
+
+  it('supports moderator menu on-demand monthly standings post and friendly empty toast', async () => {
+    const harness = createHarness('2026-12-06T12:00:00.000Z');
+    const { app, reddit } = harness;
+
+    // Empty month -> calm toast, no post
+    const emptyMenu = await postJson(app, '/internal/menu/monthly-leaderboard', {});
+    expect(emptyMenu.status).toBe(200);
+    expect(await emptyMenu.json()).toEqual({
+      showToast: 'No monthly escapes recorded yet. Escape a daily park first.',
+    });
+    expect(reddit.textPosts).toHaveLength(0);
+
+    // After an escape in Dec 2026 -> posts current month standings and navigates to it
+    harness.setNow(new Date('2026-12-01T12:00:00.000Z'));
+    reddit.currentUsername = 'ranger_mod_demo';
+    await postJson(app, '/api/run', { moves: PARK_2_PAR_MOVES });
+
+    const postedMenu = await postJson(app, '/internal/menu/monthly-leaderboard', {});
+    expect(postedMenu.status).toBe(200);
+    expect(await postedMenu.json()).toEqual({
+      navigateTo: 'https://reddit.com/r/dinodashtest/comments/t3_text_1',
+    });
+    expect(reddit.textPosts[0]?.title).toBe(
+      'Twig & Fang · December 2026 standings: top rangers of the month',
+    );
   });
 });

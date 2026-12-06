@@ -8,14 +8,17 @@ import { calculateEscapePoints } from '../../shared/scoring';
 import { simulateRun } from '../../shared/sim';
 import { solveLevel, validateLevelSchema } from '../../shared/solver';
 import {
+  monthlyLbKey,
   pointsKey,
   type ArchiveParkSummary,
   type DailyStateResponse,
+  type MonthlyLeaderboardResponse,
   type SubmitRunResponse,
 } from '../../shared/types';
 import { createApp } from '../app';
 import { BANK_DAY_KEYS, DAILY_BANK } from '../bank';
-import type { RedditLike, RedisLike, RedisTxLike, ZMemberEntry } from '../storage';
+import { buildDailyPostTitle, DAILY_POST_HOOKS, pickDailyPostHook } from '../postTitle';
+import type { RedditLike, RedisLike, RedisTxLike, ZMemberEntry, ZRangeByOptions } from '../storage';
 
 class MiniRedis implements RedisLike {
   readonly strings = new Map<string, string>();
@@ -36,10 +39,28 @@ class MiniRedis implements RedisLike {
     for (const m of members) z.set(m.member, m.score);
     return members.length;
   }
-  async zRange(k: string) {
+  async zIncrBy(k: string, member: string, value: number) {
+    const z = this.zsets.get(k) ?? new Map<string, number>();
+    this.zsets.set(k, z);
+    const next = (z.get(member) ?? 0) + value;
+    z.set(member, next);
+    return next;
+  }
+  async zRange(k: string, start: number | string = 0, stop: number | string = -1, options?: ZRangeByOptions) {
     const z = this.zsets.get(k);
     if (!z) return [];
-    return [...z.entries()].map(([member, score]) => ({ member, score })).sort((a, b) => a.score - b.score);
+    const asc = [...z.entries()].map(([member, score]) => ({ member, score })).sort((a, b) => a.score - b.score);
+    const ordered = options?.reverse ? [...asc].reverse() : asc;
+    if (options?.by === 'score') {
+      const min = start === '-inf' ? -Infinity : Number(start);
+      const max = stop === '+inf' ? Infinity : Number(stop);
+      let out = ordered.filter((e) => e.score >= min && e.score <= max);
+      if (options.limit) out = out.slice(options.limit.offset, options.limit.offset + options.limit.count);
+      return out;
+    }
+    const s = Number(start);
+    const e = Number(stop) < 0 ? ordered.length - 1 : Number(stop);
+    return ordered.slice(s, e + 1);
   }
   async zScore(k: string, member: string) { return this.zsets.get(k)?.get(member); }
   async zRank(k: string, member: string) {
@@ -68,6 +89,7 @@ class MiniRedis implements RedisLike {
       multi: async () => {},
       set: async (k, v) => { ops.push(async () => { await this.set(k, v); }); },
       zAdd: async (k, ...m) => { ops.push(async () => { await this.zAdd(k, ...m); }); },
+      zIncrBy: async (k, m, v) => { ops.push(async () => { await this.zIncrBy(k, m, v); }); },
       hIncrBy: async (k, f, v) => { ops.push(async () => { await this.hIncrBy(k, f, v); }); },
       expire: async () => {},
       exec: async () => { for (const op of ops) await op(); return ops.map(() => 'OK'); },
@@ -80,12 +102,20 @@ function makeHarness(isoDate: string) {
   let now = new Date(isoDate);
   const redis = new MiniRedis();
   const flairs: string[] = [];
+  const customPosts: Array<{ subredditName?: string; title: string }> = [];
   const reddit: RedditLike = {
     getCurrentUsername: async () => 'ranger_sam',
     getSnoovatarUrl: async () => undefined,
     setUserFlair: async ({ text }) => { if (text) flairs.push(text); },
     submitComment: async () => ({ id: 't1_abc' }),
-    submitCustomPost: async () => ({ id: 't3_xyz' }),
+    submitCustomPost: async (opts) => {
+      customPosts.push(opts);
+      return { id: `t3_xyz_${customPosts.length}` };
+    },
+    submitPost: async (opts) => {
+      customPosts.push(opts);
+      return { id: `t3_txt_${customPosts.length}` };
+    },
   };
   const app = createApp({
     redis,
@@ -95,7 +125,7 @@ function makeHarness(isoDate: string) {
     levels: TUTORIAL_PARKS,
     dailyBank: DAILY_BANK,
   });
-  return { app, redis, flairs, setNow: (d: string) => { now = new Date(d); } };
+  return { app, redis, flairs, customPosts, setNow: (d: string) => { now = new Date(d); } };
 }
 
 describe('server daily bank, anti-spoiler guards & Sunday Safari 2x points', () => {
@@ -167,9 +197,10 @@ describe('server daily bank, anti-spoiler guards & Sunday Safari 2x points', () 
     expect(run.userProgress.pointsEarned).toBe(expectedPoints);
     expect(run.userProgress.totalPoints).toBe(expectedPoints);
     expect(await redis.get(pointsKey('ranger_sam'))).toBe(String(expectedPoints));
+    expect(await redis.zScore(monthlyLbKey('2026-12'), 'ranger_sam')).toBe(expectedPoints);
     expect(flairs).toContain('Escaped Sunday Safari #007');
 
-    // Replaying the exact same winning plan does not farm extra points
+    // Replaying the exact same winning plan does not farm extra lifetime or monthly points
     const replayRes = await app.request('/api/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -178,6 +209,12 @@ describe('server daily bank, anti-spoiler guards & Sunday Safari 2x points', () 
     const replay = (await replayRes.json()) as SubmitRunResponse;
     expect(replay.userProgress.pointsEarned).toBe(expectedPoints);
     expect(replay.userProgress.totalPoints).toBe(expectedPoints);
+    expect(await redis.zScore(monthlyLbKey('2026-12'), 'ranger_sam')).toBe(expectedPoints);
+
+    const monthlyRes = await app.request('/api/leaderboard/monthly');
+    expect(monthlyRes.status).toBe(200);
+    const monthly = (await monthlyRes.json()) as MonthlyLeaderboardResponse;
+    expect(monthly.entries[0]).toMatchObject({ rank: 1, username: 'ranger_sam', points: expectedPoints });
   });
 
   it('never imports server daily bank or generator modules from src/client', () => {
@@ -240,4 +277,56 @@ describe('server daily bank, anti-spoiler guards & Sunday Safari 2x points', () 
 
     expect(safariCount).toBeGreaterThanOrEqual(6);
   }, 20_000);
+
+  it('auto-generates unique, guardrail-clean daily post titles across all 90 bank days including Sunday Safari', async () => {
+    const seenTitles = new Set<string>();
+    let prevHook = '';
+
+    const bannedPatterns = [
+      /\p{Extended_Pictographic}/u,
+      /\bjurassic\b|\bisla\s+nublar\b|\bingen\b|\bhammond\b|\bblue\b|\bclever\s+girl\b|\blife\s+finds\b/i,
+      /\bdelve\b|\bleverage\b|\bseamless\b|\bultimate\b|\belevate\b|\bunleash\b|\u2014/i,
+      /\bnot\s+[^,.!?]+,\s+(?:just|but)\s+/i,
+      /\bBig Rex\b|\bDot\b/,
+    ];
+
+    for (const allHooks of Object.values(DAILY_POST_HOOKS)) {
+      for (const hook of allHooks) {
+        for (const pat of bannedPatterns) {
+          expect(hook, `Hook failed guardrail ${pat}: "${hook}"`).not.toMatch(pat);
+        }
+      }
+    }
+
+    for (const dayKey of BANK_DAY_KEYS) {
+      const level = DAILY_BANK[dayKey]!;
+      const title = buildDailyPostTitle(level);
+      const { tier, hook } = pickDailyPostHook(level);
+
+      expect(seenTitles.has(title), `Duplicate title on ${dayKey}: "${title}"`).toBe(false);
+      seenTitles.add(title);
+      expect(title.length).toBeLessThanOrEqual(140);
+      expect(hook).not.toBe(prevHook);
+      prevHook = hook;
+
+      if (isSundaySafariDayKey(dayKey)) {
+        expect(tier).toBe('sundaySafari');
+        expect(title).toContain('(Sunday Safari · 2x pts): ');
+      } else {
+        expect(tier).not.toBe('sundaySafari');
+        expect(title).not.toContain('Sunday Safari');
+      }
+    }
+
+    // Verify live scheduler endpoint posts the right unique titles on Sunday Safari & Monday
+    const { app, customPosts, setNow } = makeHarness('2026-12-06T00:00:05Z');
+    expect((await app.request('/internal/scheduler/daily-post', { method: 'POST' })).status).toBe(200);
+    expect(customPosts[0]?.title).toBe(buildDailyPostTitle(DAILY_BANK['2026-12-06']!));
+    expect(customPosts[0]?.title).toMatch(/^Twig & Fang · Park #007 \(Sunday Safari · 2x pts\): /);
+
+    setNow('2026-12-07T00:00:05Z');
+    expect((await app.request('/internal/scheduler/daily-post', { method: 'POST' })).status).toBe(200);
+    expect(customPosts[1]?.title).toBe(buildDailyPostTitle(DAILY_BANK['2026-12-07']!));
+    expect(customPosts[1]?.title).toMatch(/^Twig & Fang · Park #008: /);
+  });
 });

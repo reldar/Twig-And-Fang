@@ -32,6 +32,13 @@
         "location": "subreddit",
         "forUserType": "moderator",
         "endpoint": "/internal/menu/post-create"
+      },
+      {
+        "label": "Post monthly Twig & Fang standings",
+        "description": "Post the top monthly Ranger Points leaderboard to this subreddit",
+        "location": "subreddit",
+        "forUserType": "moderator",
+        "endpoint": "/internal/menu/monthly-leaderboard"
       }
     ]
   },
@@ -43,6 +50,10 @@
       "daily-post": {
         "endpoint": "/internal/scheduler/daily-post",
         "cron": "0 0 * * *"
+      },
+      "monthly-leaderboard": {
+        "endpoint": "/internal/scheduler/monthly-leaderboard",
+        "cron": "5 0 1 * *"
       }
     }
   },

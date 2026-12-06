@@ -11,6 +11,7 @@ import type {
   UiResponse,
 } from '@devvit/web/shared';
 import { LEVELS } from '../shared/levels';
+import { monthKeyFromDate, previousMonthKey } from '../shared/daily';
 import { simulateRun } from '../shared/sim';
 import { formatShareFromProgress, hasShareSpoilers } from '../shared/shareFormat';
 import {
@@ -18,6 +19,7 @@ import {
   heatKey,
   isValidMoveList,
   lbKey,
+  monthlyLbKey,
   parseCoordKey,
   toCoordKey,
   type ApiErrorResponse,
@@ -26,6 +28,7 @@ import {
   type LeaderboardEntry,
   type LeaderboardResponse,
   type LevelDefinition,
+  type MonthlyLeaderboardResponse,
   type ShareCommentRequest,
   type ShareCommentResponse,
   type SubmitRunResponse,
@@ -38,9 +41,12 @@ import {
   selectDailyLevel,
 } from './levels';
 import type { DailyParkBank } from './bank';
+import { buildMonthlyChampionFlair, buildMonthlyStandingsPost } from './monthlyPost';
+import { buildDailyPostTitle } from './postTitle';
 import {
   DAILY_KEY_TTL_SECONDS,
   MAX_ATTEMPT_HISTORY,
+  MONTHLY_KEY_TTL_SECONDS,
   RUN_RATE_LIMIT_MAX_PER_MINUTE,
   RUN_RATE_LIMIT_WINDOW_SECONDS,
   assignCompetitionRanks,
@@ -48,6 +54,8 @@ import {
   avatarsKey,
   computeCompetitionRank,
   decodeLeaderboardScore,
+  monthlyPostedKey,
+  readMonthlyLeaderboard,
   recordDailyRunInRedis,
   safeGetSnoovatar,
   safeGetUsername,
@@ -62,6 +70,8 @@ export {
   RUN_RATE_LIMIT_MAX_PER_MINUTE,
   RUN_RATE_LIMIT_WINDOW_SECONDS,
 };
+export { buildDailyPostTitle, DAILY_POST_HOOKS } from './postTitle';
+export { buildMonthlyChampionFlair, buildMonthlyStandingsPost } from './monthlyPost';
 
 export interface AppDependencies {
   readonly redis: RedisLike;
@@ -130,8 +140,6 @@ function hasTamperedKeys(
 
 export const API_BODY_LIMIT_BYTES = 4096;
 
-export const POST_TITLE = "Twig & Fang · Today's park: plan your escape, don't get eaten";
-
 export function createApp(deps: AppDependencies): Hono {
   const getNow = deps.now ?? (() => new Date());
   const getLevels = (): readonly LevelDefinition[] =>
@@ -139,14 +147,87 @@ export function createApp(deps: AppDependencies): Hono {
   const dailyBank = deps.dailyBank;
 
   async function createDailyInteractivePost(): Promise<{ readonly id: string }> {
-    // Every post always serves *today's* park (one shared daily for everyone, PRD R17), so the title
-    // must stay true on any later day: no park number, weekday or par in it.
-    const title = POST_TITLE;
+    const todayLevel = selectDailyLevel(getLevels(), getNow(), dailyBank);
+    const title = buildDailyPostTitle(todayLevel);
     const subredditName = deps.context.subredditName;
 
     return deps.reddit.submitCustomPost(
       subredditName ? { subredditName, title } : { title },
     );
+  }
+
+  async function publishMonthlyStandings(
+    targetMonthKey: string,
+    options: { readonly enforceOnce: boolean },
+  ): Promise<
+    | { readonly status: 'posted'; readonly postId: string; readonly monthKey: string; readonly title: string }
+    | { readonly status: 'skipped'; readonly reason: 'already_posted' | 'no_entries'; readonly monthKey: string }
+  > {
+    const subredditName = deps.context.subredditName;
+    if (!subredditName || subredditName.trim().length === 0) {
+      throw new Error('Missing subredditName in server context');
+    }
+
+    const postedKey = monthlyPostedKey(targetMonthKey);
+    let claimedLock = false;
+    if (options.enforceOnce) {
+      let alreadyPosted = true;
+      try {
+        alreadyPosted = (await deps.redis.incrBy(postedKey, 1)) > 1;
+        if (alreadyPosted) {
+          await deps.redis.incrBy(postedKey, -1).catch(() => undefined);
+        } else {
+          claimedLock = true;
+        }
+      } catch {
+        // Fail safe on lock read error so retries never duplicate the monthly post.
+      }
+      if (alreadyPosted) {
+        return { status: 'skipped', reason: 'already_posted', monthKey: targetMonthKey };
+      }
+    }
+
+    const releaseLock = async (): Promise<void> => {
+      if (!claimedLock) return;
+      claimedLock = false;
+      await deps.redis.incrBy(postedKey, -1).catch(() => undefined);
+    };
+
+    try {
+      const board = await readMonthlyLeaderboard({
+        redis: deps.redis,
+        reddit: deps.reddit,
+        monthKey: targetMonthKey,
+        currentUsername: null,
+        includeAvatars: false,
+      });
+
+      if (board.entries.length === 0) {
+        await releaseLock();
+        return { status: 'skipped', reason: 'no_entries', monthKey: targetMonthKey };
+      }
+
+      const { title, text } = buildMonthlyStandingsPost(board);
+      const post = await deps.reddit.submitPost({ subredditName, title, text });
+
+      if (claimedLock) {
+        await deps.redis.expire(postedKey, MONTHLY_KEY_TTL_SECONDS).catch(() => undefined);
+      }
+
+      // Non-fatal champion flair for #1 (including ties, capped at 3 calls).
+      const flairText = buildMonthlyChampionFlair(targetMonthKey);
+      const champions = board.entries.filter((entry) => entry.rank === 1).slice(0, 3);
+      for (const champ of champions) {
+        await deps.reddit
+          .setUserFlair({ subredditName, username: champ.username, text: flairText })
+          .catch(() => undefined);
+      }
+
+      return { status: 'posted', postId: post.id, monthKey: targetMonthKey, title };
+    } catch (error) {
+      await releaseLock();
+      throw error;
+    }
   }
 
   const api = new Hono();
@@ -595,6 +676,34 @@ export function createApp(deps: AppDependencies): Hono {
   });
 
   // -------------------------------------------------------------------------
+  // GET /api/leaderboard/monthly — Top 10 Monthly Ranger Points + Pinned User
+  // -------------------------------------------------------------------------
+  api.get('/leaderboard/monthly', async (c) => {
+    const currentDate = getNow();
+    const monthKey = monthKeyFromDate(currentDate);
+    const currentUsername = await safeGetUsername(deps.reddit);
+
+    try {
+      const board = await readMonthlyLeaderboard({
+        redis: deps.redis,
+        reddit: deps.reddit,
+        monthKey,
+        currentUsername,
+      });
+      return c.json<MonthlyLeaderboardResponse>(board, 200);
+    } catch {
+      return c.json<ApiErrorResponse>(
+        {
+          status: 'error',
+          code: 'LEADERBOARD_UNAVAILABLE',
+          message: 'The leaderboard is napping. Your run still counts.',
+        },
+        503,
+      );
+    }
+  });
+
+  // -------------------------------------------------------------------------
   // GET /api/heatmap — Validated "Eaten here" Tile Counts + User Ring (R21, N6)
   // -------------------------------------------------------------------------
   api.get('/heatmap', async (c) => {
@@ -880,6 +989,54 @@ export function createApp(deps: AppDependencies): Hono {
       return c.json({ status: 'success', postId: post.id }, 200);
     } catch {
       return c.json({ status: 'error', message: 'Failed to create the daily Twig & Fang post.' }, 500);
+    }
+  });
+
+  // Scheduler task `monthly-leaderboard` (devvit.json cron, 00:05 UTC on the 1st): posts previous month's top rangers.
+  internal.post('/scheduler/monthly-leaderboard', async (c) => {
+    try {
+      const targetMonth = previousMonthKey(monthKeyFromDate(getNow()));
+      const outcome = await publishMonthlyStandings(targetMonth, { enforceOnce: true });
+      if (outcome.status === 'skipped') {
+        return c.json({ status: 'skipped', reason: outcome.reason, monthKey: outcome.monthKey }, 200);
+      }
+      return c.json(
+        { status: 'success', postId: outcome.postId, monthKey: outcome.monthKey, title: outcome.title },
+        200,
+      );
+    } catch {
+      return c.json(
+        { status: 'error', message: 'Failed to post the monthly Twig & Fang standings.' },
+        500,
+      );
+    }
+  });
+
+  // Mod menu trigger to post monthly standings on demand (uses current month if active, else previous month).
+  internal.post('/menu/monthly-leaderboard', async (c) => {
+    try {
+      const currentMonth = monthKeyFromDate(getNow());
+      const prevMonth = previousMonthKey(currentMonth);
+      const currentCount = await deps.redis.zCard(monthlyLbKey(currentMonth)).catch(() => 0);
+      const targetMonth = currentCount > 0 ? currentMonth : prevMonth;
+      const outcome = await publishMonthlyStandings(targetMonth, { enforceOnce: false });
+      if (outcome.status === 'skipped') {
+        return c.json<UiResponse>(
+          { showToast: 'No monthly escapes recorded yet. Escape a daily park first.' },
+          200,
+        );
+      }
+      return c.json<UiResponse>(
+        {
+          navigateTo: `https://reddit.com/r/${deps.context.subredditName}/comments/${outcome.postId}`,
+        },
+        200,
+      );
+    } catch {
+      return c.json<UiResponse>(
+        { showToast: 'Could not post monthly Twig & Fang standings. Try again.' },
+        400,
+      );
     }
   });
 

@@ -10,15 +10,19 @@ import {
   heatKey,
   isInBounds,
   lbKey,
+  monthlyLbKey,
   pointsKey,
   streakKey,
   toCoordKey,
   type AttemptHistoryEntry,
   type Coord,
   type LevelDefinition,
+  type MonthlyLeaderboardEntry,
+  type MonthlyLeaderboardResponse,
   type SimulationResult,
   type UserDailyProgress,
 } from '../shared/types';
+import { formatMonthLabel, monthKeyFromDayKey } from '../shared/daily';
 import { calculateEscapePoints, getLevelPointsMultiplier } from '../shared/scoring';
 import { isSafePartialRun } from '../shared/sim';
 
@@ -66,6 +70,7 @@ export interface RedisTxLike {
   multi(): Promise<void>;
   set(key: string, value: string): Promise<unknown>;
   zAdd(key: string, ...members: ZMemberEntry[]): Promise<unknown>;
+  zIncrBy(key: string, member: string, value: number): Promise<unknown>;
   hIncrBy(key: string, field: string, value: number): Promise<unknown>;
   expire(key: string, seconds: number): Promise<unknown>;
   /** Null or empty when a watched key changed and the transaction was aborted. */
@@ -76,6 +81,16 @@ export interface RedisTxLike {
 /** `avatars:{day}` hash of username → snoovatar URL ('' = none), filled on escape for the leaderboard. */
 export function avatarsKey(dayKey: string): string {
   return `avatars:${dayKey}`;
+}
+
+/** `mavatars:{YYYY-MM}` hash of username → snoovatar URL for monthly standings. */
+export function monthlyAvatarsKey(monthKey: string): string {
+  return `mavatars:${monthKey}`;
+}
+
+/** `monthly_posted:{YYYY-MM}` idempotency marker so the 1st-of-month recap posts at most once. */
+export function monthlyPostedKey(monthKey: string): string {
+  return `monthly_posted:${monthKey}`;
 }
 
 export interface RedditLike {
@@ -94,6 +109,11 @@ export interface RedditLike {
   submitCustomPost(options: {
     subredditName?: string;
     title: string;
+  }): Promise<{ readonly id: string }>;
+  submitPost(options: {
+    subredditName: string;
+    title: string;
+    text: string;
   }): Promise<{ readonly id: string }>;
 }
 
@@ -114,6 +134,8 @@ export const MAX_ATTEMPT_HISTORY = 50 as const;
 export const RECORD_RUN_MAX_TX_ATTEMPTS = 5;
 /** Per-day keys outlive their UTC day, then clean themselves up. */
 export const DAILY_KEY_TTL_SECONDS = 8 * 86_400;
+/** Per-month keys live ~65 days so the previous month stays available on the 1st and beyond. */
+export const MONTHLY_KEY_TTL_SECONDS = 65 * 86_400;
 
 /** Per-user `POST /api/run` rate-limit ceiling and window (fail-open on Redis error). */
 export const RUN_RATE_LIMIT_MAX_PER_MINUTE = 30 as const;
@@ -225,6 +247,156 @@ export async function computeCompetitionRank(
   } catch {
     return fallback;
   }
+}
+
+export interface RankedMonthlyRawEntry {
+  readonly member: string;
+  readonly points: number;
+  readonly rank: number;
+}
+
+/**
+ * Applies standard competition ranking (`1, 1, 3`) to descending monthly points entries.
+ */
+export function assignMonthlyCompetitionRanks(
+  rawEntries: readonly ZMemberEntry[],
+): RankedMonthlyRawEntry[] {
+  let prevPoints: number | null = null;
+  let prevRank = 1;
+
+  return rawEntries.map((item, idx) => {
+    const points = Math.max(0, Math.round(item.score));
+    const rank =
+      prevPoints !== null && points === prevPoints ? prevRank : idx + 1;
+    prevPoints = points;
+    prevRank = rank;
+    return { member: item.member, points, rank };
+  });
+}
+
+/**
+ * Computes standard competition rank for `points` in `mlb:{month}` (highest points = #1):
+ * `1 + count(members with score > points)`. Uses an ascending score range `[points + 0.5, +inf]`
+ * so it needs only 2 O(log N) calls without relying on `ZREVRANGEBYSCORE`.
+ */
+export async function computeMonthlyCompetitionRank(
+  redis: RedisLike,
+  monthKey: string,
+  points: number,
+  totalRangers: number,
+  ascZRankFallback?: number,
+): Promise<number> {
+  const cleanPoints = Math.max(0, Math.round(points));
+  const fallback =
+    ascZRankFallback !== undefined
+      ? Math.max(1, totalRangers - ascZRankFallback)
+      : 1;
+
+  try {
+    const [firstHigher] = await redis.zRange(
+      monthlyLbKey(monthKey),
+      cleanPoints + 0.5,
+      '+inf',
+      {
+        by: 'score',
+        limit: { offset: 0, count: 1 },
+      },
+    );
+    if (!firstHigher) return 1;
+    const firstHigherAscRank = await redis.zRank(
+      monthlyLbKey(monthKey),
+      firstHigher.member,
+    );
+    if (firstHigherAscRank === undefined) return fallback;
+    return Math.max(1, totalRangers - firstHigherAscRank + 1);
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * Reads Top 10 monthly Ranger Points standings + optional pinned current user row for `monthKey`.
+ */
+export async function readMonthlyLeaderboard(params: {
+  readonly redis: RedisLike;
+  readonly reddit: RedditLike;
+  readonly monthKey: string;
+  readonly currentUsername: string | null;
+  readonly includeAvatars?: boolean;
+}): Promise<MonthlyLeaderboardResponse> {
+  const { redis, reddit, monthKey, currentUsername, includeAvatars = true } = params;
+  const key = monthlyLbKey(monthKey);
+
+  const [rawTop, totalRangers, storedAvatars] = await Promise.all([
+    redis.zRange(key, 0, 9, { by: 'rank', reverse: true }),
+    redis.zCard(key),
+    includeAvatars
+      ? redis.hGetAll(monthlyAvatarsKey(monthKey)).catch((): Record<string, string> => ({}))
+      : Promise.resolve({} as Record<string, string>),
+  ]);
+
+  const avatarFor = async (member: string): Promise<string | undefined> => {
+    if (!includeAvatars) return undefined;
+    return member in storedAvatars
+      ? storedAvatars[member] || undefined
+      : safeGetSnoovatar(reddit, member);
+  };
+
+  const rankedTop = assignMonthlyCompetitionRanks(rawTop);
+
+  const entries: MonthlyLeaderboardEntry[] = await Promise.all(
+    rankedTop.map(async (item) => {
+      const snoovatarUrl = await avatarFor(item.member);
+      return {
+        rank: item.rank,
+        username: item.member,
+        points: item.points,
+        ...(snoovatarUrl ? { snoovatarUrl } : {}),
+        ...(currentUsername === item.member ? { isCurrentUser: true } : {}),
+      };
+    }),
+  );
+
+  let userEntry: MonthlyLeaderboardEntry | null =
+    entries.find((entry) => entry.isCurrentUser) ?? null;
+
+  if (!userEntry && currentUsername) {
+    const [userScore, userAscRank] = await Promise.all([
+      redis.zScore(key, currentUsername),
+      redis.zRank(key, currentUsername),
+    ]);
+
+    if (userScore !== undefined) {
+      const points = Math.max(0, Math.round(userScore));
+      const lastTop = rankedTop[rankedTop.length - 1];
+      const rank =
+        lastTop && lastTop.points === points
+          ? lastTop.rank
+          : await computeMonthlyCompetitionRank(
+              redis,
+              monthKey,
+              points,
+              totalRangers,
+              userAscRank,
+            );
+      const snoovatarUrl = await avatarFor(currentUsername);
+      userEntry = {
+        rank,
+        username: currentUsername,
+        points,
+        ...(snoovatarUrl ? { snoovatarUrl } : {}),
+        isCurrentUser: true,
+      };
+    }
+  }
+
+  return {
+    monthKey,
+    monthLabel: formatMonthLabel(monthKey),
+    entries,
+    userEntry,
+    totalRangers,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -697,7 +869,9 @@ export async function recordDailyRunInRedis(
         ...(nextTotalPoints > 0 ? { totalPoints: nextTotalPoints } : {}),
       };
 
-      // Per-day keys expire after DAILY_KEY_TTL_SECONDS; cross-day streak & points keys are kept.
+      // Per-day keys expire after DAILY_KEY_TTL_SECONDS; per-month keys after 65 days;
+      // cross-day streak & lifetime points keys are kept.
+      const monthKey = monthKeyFromDayKey(dayKey);
       await tx.multi();
       await tx.set(best, JSON.stringify(storedProgress));
       await tx.expire(best, DAILY_KEY_TTL_SECONDS);
@@ -710,6 +884,8 @@ export async function recordDailyRunInRedis(
       }
       if (pointsDelta > 0) {
         await tx.set(pointsKey(username), String(nextTotalPoints));
+        await tx.zIncrBy(monthlyLbKey(monthKey), username, pointsDelta);
+        await tx.expire(monthlyLbKey(monthKey), MONTHLY_KEY_TTL_SECONDS);
       }
       if (newHeatTile) {
         await tx.hIncrBy(heatKey(dayKey), newHeatTile, 1);
@@ -725,12 +901,18 @@ export async function recordDailyRunInRedis(
         rank = await computeCompetitionRank(redis, dayKey, bestSteps, zRank);
       }
 
-      if (newLeaderboardScore !== null) {
-        // One Reddit call per leaderboard entry/improvement, so opening the leaderboard needs none.
+      if (newLeaderboardScore !== null || pointsDelta > 0) {
+        // One Reddit call per leaderboard entry/improvement, so opening daily or monthly standings needs none.
         try {
           const url = (await reddit.getSnoovatarUrl(username)) ?? '';
-          await redis.hSet(avatarsKey(dayKey), { [username]: url });
-          await redis.expire(avatarsKey(dayKey), DAILY_KEY_TTL_SECONDS);
+          if (newLeaderboardScore !== null) {
+            await redis.hSet(avatarsKey(dayKey), { [username]: url });
+            await redis.expire(avatarsKey(dayKey), DAILY_KEY_TTL_SECONDS);
+          }
+          if (pointsDelta > 0) {
+            await redis.hSet(monthlyAvatarsKey(monthKey), { [username]: url });
+            await redis.expire(monthlyAvatarsKey(monthKey), MONTHLY_KEY_TTL_SECONDS);
+          }
         } catch {
           // Leaderboard falls back to a live lookup for players missing from the hash.
         }

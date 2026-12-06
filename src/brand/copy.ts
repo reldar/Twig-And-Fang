@@ -87,7 +87,11 @@ export const MICROCOPY = {
 
   // Leaderboard (BG §14.6, §16.2)
   leaderboardTitle: "Today's best escapes",
+  leaderboardMonthlyTitle: 'Monthly ranger standings',
+  leaderboardTabToday: 'Today',
+  leaderboardTabMonth: 'This month',
   leaderboardEmpty: 'No escapes yet today. The dinosaurs are undefeated. For now.',
+  leaderboardMonthlyEmpty: 'No points on the board this month yet. Escape today to claim #1.',
   leaderboardOfflineToast: 'The leaderboard is napping. Your run still counts.',
   dayChangedToast: "A new park just opened. That run was for yesterday's.",
   dayChangedViewToast: 'A new park just opened. Loading it now.',

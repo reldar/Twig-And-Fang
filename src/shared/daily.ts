@@ -113,3 +113,96 @@ export function specialEventForDayKey(dayKey: string): SpecialEventKind | undefi
 export function pointsMultiplierForDayKey(dayKey: string): 1 | 2 {
   return isSundaySafariDayKey(dayKey) ? 2 : 1;
 }
+
+// ---------------------------------------------------------------------------
+// UTC Month Key & Monthly Standings Helpers (`YYYY-MM`)
+// ---------------------------------------------------------------------------
+
+export const MONTH_KEY_REGEX = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+const UTC_MONTH_NAMES = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+] as const;
+
+/** Extracts `YYYY-MM` from a `YYYY-MM-DD` UTC day key. */
+export function monthKeyFromDayKey(dayKey: string): string {
+  if (!DAY_KEY_REGEX.test(dayKey)) {
+    throw new Error(`Invalid UTC dayKey: "${dayKey}"`);
+  }
+  return dayKey.slice(0, 7);
+}
+
+/** Formats a UTC `Date` as `YYYY-MM`. */
+export function monthKeyFromDate(utcDate: Date = new Date()): string {
+  return monthKeyFromDayKey(formatUtcDayKey(utcDate));
+}
+
+/** Returns the previous UTC month key (`2026-01` -> `2025-12`). */
+export function previousMonthKey(monthKey: string): string {
+  if (!MONTH_KEY_REGEX.test(monthKey)) {
+    throw new Error(`Invalid UTC monthKey: "${monthKey}"`);
+  }
+  const [yStr, mStr] = monthKey.split('-');
+  let year = Number(yStr);
+  let month = Number(mStr) - 1;
+  if (month < 1) {
+    month = 12;
+    year -= 1;
+  }
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}`;
+}
+
+/** Returns the next UTC month key (`2026-12` -> `2027-01`). */
+export function nextMonthKey(monthKey: string): string {
+  if (!MONTH_KEY_REGEX.test(monthKey)) {
+    throw new Error(`Invalid UTC monthKey: "${monthKey}"`);
+  }
+  const [yStr, mStr] = monthKey.split('-');
+  let year = Number(yStr);
+  let month = Number(mStr) + 1;
+  if (month > 12) {
+    month = 1;
+    year += 1;
+  }
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}`;
+}
+
+/** Formats `2026-12` as `"December 2026"` without locale dependence. */
+export function formatMonthLabel(monthKey: string): string {
+  if (!MONTH_KEY_REGEX.test(monthKey)) return monthKey;
+  const [yStr, mStr] = monthKey.split('-');
+  const name = UTC_MONTH_NAMES[Number(mStr) - 1] ?? mStr;
+  return `${name} ${yStr}`;
+}
+
+/** Formats `2026-12` as `"December"`. */
+export function formatMonthName(monthKey: string): string {
+  if (!MONTH_KEY_REGEX.test(monthKey)) return monthKey;
+  const [, mStr] = monthKey.split('-');
+  return UTC_MONTH_NAMES[Number(mStr) - 1] ?? monthKey;
+}
+
+/** Returns the first Sunday Safari `YYYY-MM-DD` date inside `monthKey`, if any. */
+export function firstSundaySafariInMonth(monthKey: string): string | null {
+  if (!MONTH_KEY_REGEX.test(monthKey)) return null;
+  const [yStr, mStr] = monthKey.split('-');
+  const year = Number(yStr);
+  const monthIdx = Number(mStr) - 1;
+  const daysInMonth = new Date(Date.UTC(year, monthIdx + 1, 0)).getUTCDate();
+  for (let day = 1; day <= daysInMonth; day += 1) {
+    const dayKey = `${monthKey}-${String(day).padStart(2, '0')}`;
+    if (isSundaySafariDayKey(dayKey)) return dayKey;
+  }
+  return null;
+}
